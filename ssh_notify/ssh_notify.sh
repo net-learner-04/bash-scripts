@@ -1,11 +1,9 @@
 #!/bin/bash
 
-# Installed by setup.sh in the root-owned notification directory.
+# setup.sh registers this script in place. Resolve paths independently of sshd.
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
 NOTIFY_DIR=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd) || exit 0
-# Support the previous install path during migration.
-[[ $NOTIFY_DIR != /usr/local/bin ]] || NOTIFY_DIR=/etc/ssh_notify
 WEBHOOK_PATH="$NOTIFY_DIR/discord_webhook.conf"
 LOG_PATH="$NOTIFY_DIR/ssh_notify.log"
 
@@ -16,9 +14,14 @@ case "$PAM_TYPE" in
     *) exit 0 ;;
 esac
 
+private_file() {
+    [[ -f $1 && ! -L $1 && $(stat -c '%u:%a:%h' -- "$1") == "$EUID:600:1" ]]
+}
+
 log() {
     local message="event=$PAM_TYPE pid=$$ $*"
-    if ! printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$message" 2>/dev/null >> "$LOG_PATH"; then
+    if ! private_file "$LOG_PATH" ||
+       ! printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$message" 2>/dev/null >> "$LOG_PATH"; then
         logger -t ssh_notify -- "$message"
     fi
 }
@@ -33,8 +36,8 @@ for tool in curl jq; do
 done
 
 # Accept both a plain URL and the old quoted assignment as data only.
-if [[ ! -f $WEBHOOK_PATH || -L $WEBHOOK_PATH || $(stat -c '%u:%a' "$WEBHOOK_PATH") != 0:600 ]]; then
-    log "Webhook config missing or unsafe. Expected a root-owned file with mode 600."
+if ! private_file "$WEBHOOK_PATH"; then
+    log "Webhook config missing or unsafe. Expected owner UID $EUID and mode 600."
     exit 0
 fi
 mapfile -t lines < "$WEBHOOK_PATH" || { log "Cannot read webhook config."; exit 0; }
