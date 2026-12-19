@@ -25,10 +25,10 @@ sleep 2
 # Repository folder path
 REPO_DIR="/srv/repo"
 
-USER_NAME=$(logname)
+USER_NAME=${SUDO_USER:-$(id -un)}
 
 # Display a list of currently automatically mounted devices.
-ls /media/$USER_NAME/; echo
+ls "/media/$USER_NAME/"; echo
 
 # USB Mount Point (Requires changes in an auto-mount environment.)
 read -r -p "Enter the current USB mount point (absolute path): " USB_MOUNT; echo
@@ -67,29 +67,22 @@ then
 
     if [ "$CREATEREPO_INST" = 'y' ]; then
         echo "The 'createrepo' command is currently being installed..."; echo
-        yum install createrepo -y
+        dnf install createrepo_c -y || exit 1
     else
-        echo "Since the installation will not proceed, the system will shut down."
+        echo "Since the installation will not proceed, the script will exit."
         exit 1
     fi
 fi
 
-# Create a repository folder
-mkdir -p "$REPO_DIR"
+mkdir -p "$REPO_DIR" || exit 1
 
-# Use the 'find' command to filter and copy the '.rpm' 
-# files in the mount path to the local repository.
-find "$USB_MOUNT" -name "*.rpm" -exec cp {} "$REPO_DIR" +
-
-if [ $? -ne 0 ]
-then
-    echo "Failed to copy RPM files. Please check USB mount status or disk space."
+# Verify the source, even if an old repository already contains RPMs.
+if ! first_rpm=$(find "$USB_MOUNT" -type f -name '*.rpm' -print -quit) || [[ -z $first_rpm ]]; then
+    echo "No RPMs found on the source drive or the search failed."
     exit 1
 fi
-
-if [ -z "$(ls -A "$REPO_DIR" 2>/dev/null | grep '\.rpm$')" ]
-then
-    echo "Failed to copy RPM files. No .rpm files found or USB is not mounted."
+if ! find "$USB_MOUNT" -type f -name '*.rpm' -exec cp -t "$REPO_DIR" -- {} +; then
+    echo "Failed to copy RPM files. Check USB mount status or disk space."
     exit 1
 fi
 
@@ -118,12 +111,12 @@ fi
 # Configuring the settings file to install programs
 # using files on my computer (or USB drive) 
 # without an internet connection
-cat << EOF > /etc/yum.repos.d/local.repo
+cat << EOF > /etc/yum.repos.d/local.repo || exit 1
 [local-repo]
 name=Local Repository
 baseurl=file://$REPO_DIR
 enabled=1
-gpgcheck=0
+gpgcheck=1
 EOF
 
 echo "The local repository setup is now complete."
