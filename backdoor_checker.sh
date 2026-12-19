@@ -31,75 +31,78 @@ GREEN='\033[0;32m'
 RED='\033[0;31m'
 NC='\033[0m'
 
-EFI_LIST=$(ls -1a /boot/efi/EFI/)
+check_status=0
+unavailable() {
+    printf '%bUnable to check %s.%b\n' "$RED" "$1" "$NC" >&2
+    check_status=1
+}
 
-# Check for suspicious EFI mount entries.
-echo "$EFI_LIST" | while read -r line; do
-    # Skip if the line is empty or is a base directory. (`.` and `..`)
-    if [ "$line" = "." ] || [ "$line" = ".." ] || [ -z "$line" ]; then
-        continue
-    fi
-    # Check for suspicious entries that do not match known legitimate EFI directories.
-    if echo "$line" | grep -viE "(rocky|boot|ubuntu|debian|fedora|opensuse|arch|microsoft)"; then
-        echo -e "${RED}A suspicious mount entry exists: $line${NC}"; echo
-    else
-        echo -e "${GREEN}No suspicious mount entries detected: $line${NC}"; echo
-    fi
-done
-echo
-
-# Check for suspicious EFI boot entries.
-efibootmgr -v | grep -E '^Boot[0-9]{4}' | awk '{$1=""; sub(/^ /, ""); print}' | awk '{$NF=""; print}' | while read -r line; do
-    # Check for suspicious entries that do not match known legitimate boot entries.
-    if echo "$line" | grep -viE "(rocky|shim|grub|redhat|centos|fedora|windows boot manager|uefi os|hd\(|nvme|sata|usb)"; then
-        echo -e "${RED}Potential backdoor or unauthorized entry found: $line${NC}"; echo
-    else
-        echo -e "${GREEN}No suspicious entries detected: $line${NC}"; echo
-    fi
-done
-echo
-
-# Check Secure Boot status.
-SECURE_BOOT_STATE=$(mokutil --sb-state | grep -i "secureboot" | awk '{print $NF}')
-
-# Check if Secure Boot is enabled or disabled and provide a warning if it is disabled.
-if [ "$SECURE_BOOT_STATE" = "disabled" ]; then
-    echo -e "${RED}Secure Boot is disabled. This may indicate a potential security risk.${NC}"; echo
-else
-    echo -e "${GREEN}Secure Boot is enabled.${NC}"; echo
-fi
-echo
-
-# Save the list of currently bound items.
-BIND_LIST=$(ss -tulpn | grep -oP 'users:\(\("\K[^"]+' | sort -u)
-
-if [ -z "$BIND_LIST" ]; then
-    echo -e "${GREEN}No active process bindings found via ss.${NC}"; echo 
-else 
-    echo "$BIND_LIST" | while read -r line; do
-        # Check for suspicious network bindings that do not match known legitimate services.
-        if [[ "$line" =~ systemd|sshd|nginx|apache|mysql|postgresql|docker|chronyd ]]; then
-            echo -e "${GREEN}No suspicious network bindings detected: $line${NC}"; echo
-        else
-            echo -e "${RED}Suspicious network binding detected: $line${NC}"; echo
-        fi
+# Names are hints for manual review, not an integrity check.
+if [[ -d /boot/efi/EFI && -r /boot/efi/EFI ]]; then
+    shopt -s nullglob dotglob
+    for entry in /boot/efi/EFI/*; do
+        name=${entry##*/}
+        case ${name,,} in
+            rocky|boot|ubuntu|debian|fedora|opensuse|arch|microsoft) echo "Known EFI name: $name" ;;
+            *) echo "Review EFI entry: $name" ;;
+        esac
     done
+    shopt -u nullglob dotglob
+else
+    unavailable "EFI directory"
 fi
-echo
 
-# Install rkhunter and chkrootkit if not already installed.
-echo "Installing rkhunter..."; echo
+if boots=$(efibootmgr -v); then
+    echo "Review firmware boot entries:"
+    entries=$(grep -Ei '^Boot[[:xdigit:]]{4}' <<< "$boots") || unavailable "firmware entries"
+    while read -r entry; do
+        [[ -n $entry ]] || continue
+        if [[ ${entry,,} =~ ^boot[[:xdigit:]]{4}\*?[[:space:]]+(rocky|shim|grub|redhat|centos|fedora|windows\ boot\ manager|uefi\ os|nvme|sata|usb)([[:space:]]|$) ]]; then
+            echo "Known boot label: $entry"
+        else
+            echo "Review boot label: $entry"
+        fi
+    done <<< "$entries"
+else
+    unavailable "firmware entries"
+fi
 
-dnf install -qy epel-release
-dnf install -qy rkhunter
+if state=$(LC_ALL=C mokutil --sb-state); then
+    case "$state" in
+        "SecureBoot enabled") echo -e "${GREEN}Secure Boot is enabled.${NC}" ;;
+        "SecureBoot disabled"*) echo -e "${RED}Secure Boot is disabled.${NC}" ;;
+        *) echo "$state"; unavailable "Secure Boot status" ;;
+    esac
+else
+    unavailable "Secure Boot status"
+fi
 
-# Update rkhunter database and perform rootkit checks.
-echo "Updating rkhunter database..."; echo
+if sockets=$(ss -tulpn); then
+    echo "Review listening sockets and their owning processes:"
+    printf '%s\n' "$sockets"
+    while read -r process; do
+        case "$process" in
+            systemd|sshd|nginx|apache|httpd|mysql|mysqld|postgres|postgresql|docker|chronyd) ;;
+            *) echo "Review listening process: $process" ;;
+        esac
+    done < <(grep -oP '\("\K[^"]+' <<< "$sockets" | sort -u)
+else
+    unavailable "listening sockets"
+fi
 
-rkhunter --update >/dev/null 2>&1
-rkhunter --propupd >/dev/null 2>&1
+if ! command -v rkhunter >/dev/null; then
+    dnf install -qy epel-release && dnf install -qy rkhunter || exit 1
+fi
 
-# Perform rootkit checks using rkhunter and chkrootkit.
-echo "Executing rkhunter check..."; echo
+# File properties must only be updated after independently verifying the system.
+echo "Updating rkhunter data files..."
+rkhunter --update
+update_status=$?
+# rkhunter returns 2 when updates were installed.
+if (( update_status != 0 && update_status != 2 )); then
+    unavailable "rkhunter updates"
+fi
 
-rkhunter --check --sk
+echo "Executing rkhunter check..."
+rkhunter --check --sk || exit $?
+exit "$check_status"
