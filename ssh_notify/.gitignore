@@ -1,3 +1,5 @@
 discord_webhook.conf*
 ssh_notify.log*
 .webhook.*
+sshd.pam.bak.*
+.install.*/
