@@ -90,31 +90,37 @@ if [ -z "$WAKE_EPOCH" ]; then
     exit 1
 fi
 
-if [ "$WAKE_EPOCH" -lt "$NOW_EPOCH" ]; then
-    echo "The wake-up time can't be in the past."
+if (( WAKE_EPOCH <= NOW_EPOCH )); then
+    echo "The wake-up time must be in the future." >&2
     exit 1
 fi
 
-# Check that the wake-up time isn't earlier than the shutdown time
-if [ "$OFF_TIME" != "now" ] && [ "$WAKE_EPOCH" -lt "$OFF_EPOCH" ]; then
-    echo "The wake-up time must be after the shutdown time."
+command -v rtcwake >/dev/null || { echo "rtcwake is not installed." >&2; exit 1; }
+if [[ $OFF_TIME == now ]]; then
+    rtcwake -m off -t "$WAKE_EPOCH" || { echo "rtcwake failed." >&2; exit 1; }
+    exit 0
+fi
+
+if (( OFF_EPOCH <= NOW_EPOCH || WAKE_EPOCH <= OFF_EPOCH )); then
+    echo "Shutdown must be in the future and before wake-up." >&2
     exit 1
 fi
 
-# The actual logic behind the execution of the rtcwake command.
-if [ "$OFF_TIME" = "now" ]; then
-    rtcwake -m off --date "$ON_DATE $ON_TIME"
-else
-    # Check if the atd service is running; if it's not, start it.
-    if ! systemctl is-active --quiet atd; then
-        echo "atd daemon is not running. Starting atd service."
-        
-        systemctl start atd
-        systemctl enable atd >/dev/null 2>&1
-    fi
-    
-    # The -M option prevents emails from being sent.
-    echo "rtcwake -m off --date '$ON_DATE $ON_TIME'" | at -M "$OFF_TIME"
+command -v at >/dev/null || { echo "Install the at package first." >&2; exit 1; }
+if ! systemctl is-active --quiet atd; then
+    systemctl enable --now atd || { echo "Cannot start atd." >&2; exit 1; }
 fi
 
-echo "Shutdown and wake-up schedule set successfully."; echo
+# at queues by minute. Wait for the intended second and skip stale jobs.
+at_time=$(date -d "@$OFF_EPOCH" +%Y%m%d%H%M) || exit 1
+if ! at -M -t "$at_time" << EOF
+delay=\$(( $OFF_EPOCH - \$(date +%s) ))
+if [ "\$delay" -gt 0 ]; then sleep "\$delay" || exit 1; fi
+[ "\$(date +%s)" -lt "$WAKE_EPOCH" ] || exit 1
+rtcwake -m off -t "$WAKE_EPOCH"
+EOF
+then
+    echo "Failed to queue shutdown." >&2
+    exit 1
+fi
+echo "Shutdown job queued for $CURRENT_DATE $OFF_TIME. Requested wake-up: $ON_DATE $ON_TIME."
