@@ -23,8 +23,12 @@ echo; echo
 
 sleep 2
 
-# Iterate over all NVMe/SATA disks detected by smartctl and check their SMART health attributes.
-for dev in $(lsblk -n -d -o NAME | grep -E '^nvme|^sd|^hd' | sed 's#^#/dev/#'); do
+command -v smartctl >/dev/null || { echo "Install smartmontools first." >&2; exit 1; }
+devices=$(lsblk -dnro NAME,TYPE) || exit 1
+status=0
+while read -r name type; do
+    [[ $type == disk && $name =~ ^(nvme|sd|hd) ]] || continue
+    dev="/dev/$name"
     echo "  ===== $dev ====="; echo
 
     # Displaying the Model Name and Serial Number.
@@ -34,8 +38,17 @@ for dev in $(lsblk -n -d -o NAME | grep -E '^nvme|^sd|^hd' | sed 's#^#/dev/#'); 
     echo "  Model : ${MODEL:-N/A}"; echo
     echo "  S/N : ${SERIAL:-N/A}"; echo
 
-    # Variables contained in the raw smartctl execution output.
-    INFO=$(smartctl -A "$dev")
+    # Preserve data returned alongside SMART health warnings.
+    INFO=$(LC_ALL=C smartctl -A "$dev")
+    result=$?
+    if (( result & 7 )); then
+        echo "  SMART query failed or incomplete (status $result)." >&2
+        status=1
+        if (( result & 3 )); then
+            echo "$INFO" >&2
+            continue
+        fi
+    fi
 
     # Extract key SMART attributes from the output
     CRITICAL_WARNING=$(echo "$INFO" | grep -oP 'Critical Warning:\s*\K\S+')
@@ -51,7 +64,7 @@ for dev in $(lsblk -n -d -o NAME | grep -E '^nvme|^sd|^hd' | sed 's#^#/dev/#'); 
     UNCORRECTABLE=$(echo "$INFO" | awk '/Offline_Uncorrectable/ {print $10}')
 
     # Critical Warning should be 0x00; any other value indicates a problem.
-    if [ "$CRITICAL_WARNING" != "0x00" ]; then
+    if [[ -n $CRITICAL_WARNING && $CRITICAL_WARNING != 0x00 ]]; then
         echo "  Critical Warning: $CRITICAL_WARNING"
         echo
     fi
@@ -68,7 +81,7 @@ for dev in $(lsblk -n -d -o NAME | grep -E '^nvme|^sd|^hd' | sed 's#^#/dev/#'); 
         echo
     fi
 
-    # Any non-zero value here means actual data corruption/integrity issues have occurred.
+    # Report media and data integrity events recorded by the drive.
     if [ -n "$INTEGRITY_ERRORS" ] && [ "$INTEGRITY_ERRORS" -gt 0 ]; then
         echo "  Data Integrity Errors Occur: $INTEGRITY_ERRORS"
         echo
@@ -86,6 +99,19 @@ for dev in $(lsblk -n -d -o NAME | grep -E '^nvme|^sd|^hd' | sed 's#^#/dev/#'); 
         echo
     fi
 
-    echo "  Percentage Used: ${PERCENTAGE_USED}%"; echo
-    echo "  Error Log Entries: $ERROR_LOG"; echo
-done
+    if [[ $UNCORRECTABLE =~ ^[0-9]+$ ]] && (( UNCORRECTABLE > 0 )); then
+        echo "  Offline Uncorrectable Sector Count: $UNCORRECTABLE"
+        echo
+    fi
+
+    # Only display NVMe fields when the device reports them.
+    if [[ -n $PERCENTAGE_USED ]]; then
+        echo "  Percentage Used: ${PERCENTAGE_USED}%"; echo
+    elif [[ $name == nvme* ]]; then
+        echo "  Percentage Used: N/A"; echo
+    fi
+    if [[ -n $ERROR_LOG ]]; then
+        echo "  Error Log Entries: $ERROR_LOG"; echo
+    fi
+done <<< "$devices"
+exit "$status"
