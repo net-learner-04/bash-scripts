@@ -11,65 +11,31 @@ LOG_PATH="$LOG_DIR/ssh_notify.log"
 
 TIMESTAMP=$(date '+%Y-%m-%d %H:%M:%S')
 
-# Ensure log directory exists before writing logs
-if [ ! -d "$LOG_DIR" ]
-then
-    mkdir -p "$LOG_DIR"
-fi
+umask 077
+[[ $PAM_SERVICE == sshd ]] || exit 0
+log() {
+    printf '%s %s\n' "$TIMESTAMP" "$*" >> "$LOG_PATH"
+}
+for tool in curl jq; do
+    if ! command -v "$tool" >/dev/null; then
+        log "Missing dependency: $tool"
+        exit 0
+    fi
+done
 
-# Verify curl is installed for sending HTTP requests
-if ! command -v curl &> /dev/null
-then
-    echo "$TIMESTAMP The curl package is not installed." \
-    >> "$LOG_PATH"
+# Accept both a plain URL and the old quoted assignment as data only.
+if [[ ! -f $WEBHOOK_PATH || -L $WEBHOOK_PATH || $(stat -c '%u:%a' "$WEBHOOK_PATH") != 0:600 ]]; then
+    log "Webhook config missing or unsafe. Expected a root-owned file with mode 600."
     exit 0
 fi
-
-# Verify jq is installed for JSON construction
-if ! command -v jq &> /dev/null
-then
-    echo "$TIMESTAMP The jq package is not installed." >> "$LOG_PATH"
-    exit 0
+mapfile -t lines < "$WEBHOOK_PATH" || exit 0
+legacy='^DISCORD_WEBHOOK="([^"]+)"$'
+DISCORD_WEBHOOK=${lines[0]}
+if [[ $DISCORD_WEBHOOK =~ $legacy ]]; then
+    DISCORD_WEBHOOK=${BASH_REMATCH[1]}
 fi
-
-# Check if webhook configuration file exists
-if [ ! -e "$WEBHOOK_PATH" ]
-then
-    echo "$TIMESTAMP The Discord webhook file cannot be found." \
-    >> "$LOG_PATH"
-    exit 0
-fi
-
-# Ensure log file exists before writing
-if [ ! -f "$LOG_PATH" ]
-then
-    echo "$TIMESTAMP The log file cannot be found. The file will be created." \
-    >> "$LOG_PATH"
-fi
-
-# Always record that pam_exec actually invoked this script.
-echo "$TIMESTAMP [DEBUG] invoked service=$PAM_SERVICE type=$PAM_TYPE user=$PAM_USER rhost=$PAM_RHOST" >> "$LOG_PATH"
-
-# Load Discord webhook URL from external config file
-source "$WEBHOOK_PATH"
-
-# Validate that webhook URL is not empty after sourcing
-if [ -z "$DISCORD_WEBHOOK" ]
-then
-    echo "$TIMESTAMP DISCORD_WEBHOOK is missing or empty." >> "$LOG_PATH"
-    exit 0
-fi
-
-# Validate webhook URL format to avoid invalid requests
-if [[ "$DISCORD_WEBHOOK" != https://discord.com/api/webhooks/* ]]
-then
-    echo "$TIMESTAMP DISCORD_WEBHOOK format looks invalid." >> "$LOG_PATH"
-    exit 0
-fi
-
-# Ensure script runs only for SSH sessions
-if [ "$PAM_SERVICE" != "sshd" ]
-then
+if [[ ${#lines[@]} != 1 || ! $DISCORD_WEBHOOK =~ ^https://discord\.com/api/webhooks/[0-9]+/[A-Za-z0-9._-]+$ ]]; then
+    log "Invalid Discord webhook configuration."
     exit 0
 fi
 
@@ -148,22 +114,16 @@ jq -n \
       timestamp: $timestamp
     }
   ]
-}')
+}') || { log "Cannot construct JSON payload."; exit 0; }
 
-# Send payload to Discord webhook and capture HTTP response code
-# --max-time limits how long curl can block, so a slow/unreachable
-# Discord endpoint never delays the SSH login/logout itself
-STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
-    --max-time 5 \
-    -X POST \
-    -H "Content-Type: application/json" \
-    -d "$EMBEDS" \
-    "$DISCORD_WEBHOOK")
-
-# Log result based on HTTP response status
-if [[ "$STATUS" -eq 200 || "$STATUS" -eq 204 ]]
-then
-    echo "$TIMESTAMP Discord notification sent successfully." >> "$LOG_PATH"
+# Keep the webhook token out of the process command line.
+STATUS=$(curl -q -s -o /dev/null -w "%{http_code}" --max-time 5 \
+    -H "Content-Type: application/json" -d "$EMBEDS" \
+    --config - <<< "url = \"$DISCORD_WEBHOOK\"")
+if [[ $? == 0 && ( $STATUS == 200 || $STATUS == 204 ) ]]; then
+    log "Discord notification sent ($PAM_TYPE)."
 else
-    echo "$TIMESTAMP Failed to send Discord notification (status: $STATUS)." >> "$LOG_PATH"
+    log "Discord notification failed ($PAM_TYPE, status: $STATUS)."
 fi
+# Notification failures must not prevent a login.
+exit 0
