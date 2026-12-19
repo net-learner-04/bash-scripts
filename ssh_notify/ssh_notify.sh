@@ -1,21 +1,30 @@
 #!/bin/bash
 
-# Must copy or move ssh_notify.sh file's location.
-# absolute path: /usr/local/bin/ssh_notify.sh
-
-
-WEBHOOK_PATH="/etc/ssh_notify/discord_webhook.conf"
-
-LOG_DIR="/var/log"
-LOG_PATH="$LOG_DIR/ssh_notify.log"
-
-TIMESTAMP=$(date '+%Y-%m-%d %H:%M:%S')
-
+# Installed by setup.sh in the root-owned notification directory.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
+NOTIFY_DIR=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd) || exit 0
+# Support the previous install path during migration.
+[[ $NOTIFY_DIR != /usr/local/bin ]] || NOTIFY_DIR=/etc/ssh_notify
+WEBHOOK_PATH="$NOTIFY_DIR/discord_webhook.conf"
+LOG_PATH="$NOTIFY_DIR/ssh_notify.log"
+
 [[ $PAM_SERVICE == sshd ]] || exit 0
+case "$PAM_TYPE" in
+    open_session)  TITLE="New SSH Login Detected"; COLOR=3066993 ;;
+    close_session) TITLE="SSH Session Closed"; COLOR=9807270 ;;
+    *) exit 0 ;;
+esac
+
 log() {
-    printf '%s %s\n' "$TIMESTAMP" "$*" >> "$LOG_PATH"
+    local message="event=$PAM_TYPE pid=$$ $*"
+    if ! printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$message" 2>/dev/null >> "$LOG_PATH"; then
+        logger -t ssh_notify -- "$message"
+    fi
 }
+
+log "received"
+TIMESTAMP=$(date '+%Y-%m-%d %H:%M:%S')
 for tool in curl jq; do
     if ! command -v "$tool" >/dev/null; then
         log "Missing dependency: $tool"
@@ -28,7 +37,7 @@ if [[ ! -f $WEBHOOK_PATH || -L $WEBHOOK_PATH || $(stat -c '%u:%a' "$WEBHOOK_PATH
     log "Webhook config missing or unsafe. Expected a root-owned file with mode 600."
     exit 0
 fi
-mapfile -t lines < "$WEBHOOK_PATH" || exit 0
+mapfile -t lines < "$WEBHOOK_PATH" || { log "Cannot read webhook config."; exit 0; }
 legacy='^DISCORD_WEBHOOK="([^"]+)"$'
 DISCORD_WEBHOOK=${lines[0]}
 if [[ $DISCORD_WEBHOOK =~ $legacy ]]; then
@@ -39,36 +48,9 @@ if [[ ${#lines[@]} != 1 || ! $DISCORD_WEBHOOK =~ ^https://discord\.com/api/webho
     exit 0
 fi
 
-# Determine event type (login or logout)
-if [ "$PAM_TYPE" == "open_session" ]
-then
-    TITLE="New SSH Login Detected"
-    COLOR="3066993"
-elif [ "$PAM_TYPE" == "close_session" ]
-then
-    TITLE="SSH Session Closed"
-    COLOR="9807270"
-else
-    exit 0
-fi
-
-# Fallback for missing SSH username
-if [ "$PAM_USER" == "" ]
-then
-    USERNAME="UNKNOWN USER NAME"
-else
-    USERNAME=$PAM_USER
-fi
-
-# Fallback for missing remote IP address
-if [ "$PAM_RHOST" == "" ]
-then
-    IP_ADDR="UNKNOWN IP ADDRESS"
-else
-    IP_ADDR=$PAM_RHOST
-fi
-
-SERVER_HOSTNAME=$(hostname)
+USERNAME=${PAM_USER:-unknown}
+IP_ADDR=${PAM_RHOST:-unknown}
+SERVER_HOSTNAME=$(hostname) || SERVER_HOSTNAME=unknown
 ISO_TIME=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 
 # Build Discord embed JSON payload using jq
@@ -116,14 +98,15 @@ jq -n \
   ]
 }') || { log "Cannot construct JSON payload."; exit 0; }
 
-# Keep the webhook token out of the process command line.
+# Request server confirmation. Never put the token on the command line or in logs.
 STATUS=$(curl -q -s -o /dev/null -w "%{http_code}" --max-time 5 \
     -H "Content-Type: application/json" -d "$EMBEDS" \
-    --config - <<< "url = \"$DISCORD_WEBHOOK\"")
-if [[ $? == 0 && ( $STATUS == 200 || $STATUS == 204 ) ]]; then
-    log "Discord notification sent ($PAM_TYPE)."
+    --config - <<< "url = \"$DISCORD_WEBHOOK?wait=true\"")
+result=$?
+if [[ $result == 0 && ( $STATUS == 200 || $STATUS == 204 ) ]]; then
+    log "sent http=$STATUS"
 else
-    log "Discord notification failed ($PAM_TYPE, status: $STATUS)."
+    log "failed curl=$result http=${STATUS:-000}"
 fi
-# Notification failures must not prevent a login.
+# Notification failures must not prevent a login or logout.
 exit 0
