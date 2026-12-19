@@ -5,6 +5,9 @@
 umask 077
 die() { echo "$*" >&2; exit 1; }
 (( EUID == 0 )) || die "Run setup as root."
+if (( $# > 1 )) || [[ $# == 1 && $1 != --change-webhook ]]; then
+    die "Usage: bash setup.sh [--change-webhook]"
+fi
 SOURCE_DIR=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd) || exit 1
 SOURCE="$SOURCE_DIR/ssh_notify.sh"
 NOTIFY_DIR=/etc/ssh_notify
@@ -35,23 +38,40 @@ cleanup() {
 }
 trap cleanup EXIT
 
-prompt="Enter your Discord webhook URL"
-[[ ! -f $WEBHOOK_PATH ]] || prompt+=" (Enter to keep existing)"
-read -rs -p "$prompt: " webhook || exit 1
-echo
-if [[ -z $webhook && -f $WEBHOOK_PATH ]]; then
+valid_webhook() {
+    [[ $1 =~ ^https://discord\.com/api/webhooks/[0-9]+/[A-Za-z0-9._-]+$ ]]
+}
+
+# Reuse either supported config format without sourcing it or prompting again.
+webhook=""
+if [[ -f $WEBHOOK_PATH && $1 != --change-webhook ]]; then
     mapfile -t lines < "$WEBHOOK_PATH" || die "Cannot read existing configuration."
-    [[ ${#lines[@]} == 1 ]] || die "Invalid existing configuration."
-    webhook=${lines[0]}
-    legacy='^DISCORD_WEBHOOK="([^"]+)"$'
-    [[ ! $webhook =~ $legacy ]] || webhook=${BASH_REMATCH[1]}
+    if (( ${#lines[@]} == 1 )); then
+        webhook=${lines[0]}
+        legacy='^DISCORD_WEBHOOK="([^"]+)"$'
+        if [[ $webhook =~ $legacy ]]; then
+            webhook=${BASH_REMATCH[1]}
+        fi
+    fi
+    unset lines
 fi
-[[ $webhook =~ ^https://discord\.com/api/webhooks/[0-9]+/[A-Za-z0-9._-]+$ ]] ||
-    die "Invalid Discord webhook URL."
-printf 'DISCORD_WEBHOOK="%s"\n' "$webhook" > "$stage/config" || exit 1
-unset webhook lines
+
+if valid_webhook "$webhook"; then
+    chmod 600 "$WEBHOOK_PATH" && chown root:root "$WEBHOOK_PATH" || exit 1
+    echo "Using $WEBHOOK_PATH. To replace the URL, run setup.sh --change-webhook."
+else
+    echo "A Discord webhook URL is required. Input will be hidden."
+    while :; do
+        read -rs -p "Discord webhook URL: " webhook || die "No URL received. Configuration unchanged."
+        echo
+        valid_webhook "$webhook" && break
+        echo "Invalid Discord webhook URL. Try again." >&2
+    done
+    printf 'DISCORD_WEBHOOK="%s"\n' "$webhook" > "$stage/config" || exit 1
+    chmod 600 "$stage/config" && chown root:root "$stage/config" || exit 1
+fi
+unset webhook
 install -m 700 -o root -g root "$SOURCE" "$stage/script" || exit 1
-chmod 600 "$stage/config" && chown root:root "$stage/config" || exit 1
 
 # Preserve the normal script and log labels after moving them under /etc.
 if selinuxenabled; then
@@ -66,7 +86,10 @@ if selinuxenabled; then
     set_label "$LOG_PATH" var_log_t '/etc/ssh_notify/ssh_notify\.log'
 fi
 
-mv -fT -- "$stage/config" "$WEBHOOK_PATH" || exit 1
+if [[ -f $stage/config ]]; then
+    mv -fT -- "$stage/config" "$WEBHOOK_PATH" || die "Cannot save webhook configuration."
+    echo "Saved webhook configuration to $WEBHOOK_PATH."
+fi
 mv -fT -- "$stage/script" "$NOTIFY_SCRIPT" || exit 1
 if [[ -f $OLD_LOG ]]; then
     destination=$LOG_PATH
