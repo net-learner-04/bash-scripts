@@ -1,63 +1,118 @@
 #!/bin/bash
 
-# path: /usr/local/bin/setup_ssh_notify.sh
-
-# Ensure this script is run with root privileges (required to modify PAM config)
-if [ "$(id -u)" -ne 0 ]
-then
-    echo "This script must be run as root."
-    exit 1
-fi
-
-PAM_SSHD="/etc/pam.d/sshd"
-NOTIFY_SCRIPT="/usr/local/bin/ssh_notify.sh"
-PAM_LINE="session optional pam_exec.so $NOTIFY_SCRIPT"
-WEBHOOK_DIR="/etc/ssh_notify"
-WEBHOOK_PATH="$WEBHOOK_DIR/discord_webhook.conf"
-
-die() { echo "$*" >&2; exit 1; }
+# Install a private, self-contained notification directory, never a PAM hook
+# pointing at the user's writable Git checkout.
 umask 077
-for tool in curl jq restorecon; do
+die() { echo "$*" >&2; exit 1; }
+(( EUID == 0 )) || die "Run setup as root."
+SOURCE_DIR=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd) || exit 1
+SOURCE="$SOURCE_DIR/ssh_notify.sh"
+NOTIFY_DIR=/etc/ssh_notify
+NOTIFY_SCRIPT="$NOTIFY_DIR/ssh_notify.sh"
+WEBHOOK_PATH="$NOTIFY_DIR/discord_webhook.conf"
+LOG_PATH="$NOTIFY_DIR/ssh_notify.log"
+OLD_LOG=/var/log/ssh_notify.log
+OLD_SCRIPT=/usr/local/bin/ssh_notify.sh
+PAM_SSHD=/etc/pam.d/sshd
+
+for tool in curl jq restorecon selinuxenabled; do
     command -v "$tool" >/dev/null || die "Install $tool first."
 done
+[[ -f $SOURCE && ! -L $SOURCE ]] && bash -n "$SOURCE" || die "Missing or invalid $SOURCE."
 [[ -f $PAM_SSHD && ! -L $PAM_SSHD ]] || die "Expected a regular sshd PAM configuration."
-[[ -f $NOTIFY_SCRIPT && ! -L $NOTIFY_SCRIPT ]] || die "Copy ssh_notify.sh to $NOTIFY_SCRIPT first."
-[[ ! -L $WEBHOOK_DIR && ! -L $WEBHOOK_PATH ]] || die "Unexpected symlink in webhook configuration."
-bash -n "$NOTIFY_SCRIPT" || die "Invalid notification script."
-[[ $(stat -c %u "$NOTIFY_SCRIPT") == 0 ]] || die "Install the notification script as root."
+[[ ! -L $NOTIFY_DIR ]] || die "Unexpected directory symlink."
+install -d -m 700 -o root -g root "$NOTIFY_DIR" || die "Cannot prepare notification directory."
+for file in "$WEBHOOK_PATH" "$LOG_PATH" "$NOTIFY_SCRIPT" "$OLD_LOG"; do
+    [[ ! -L $file && ( ! -e $file || -f $file ) ]] || die "Unexpected path: $file"
+done
 
-read -rs -p "Enter your Discord webhook URL: " DISCORD_WEBHOOK_INPUT || exit 1
-echo
-[[ $DISCORD_WEBHOOK_INPUT =~ ^https://discord\.com/api/webhooks/[0-9]+/[A-Za-z0-9._-]+$ ]] ||
-    die "Invalid Discord webhook URL."
-
-chmod 755 "$NOTIFY_SCRIPT" && restorecon "$NOTIFY_SCRIPT" || die "Script preparation failed."
-install -d -m 700 -o root -g root "$WEBHOOK_DIR" || die "Cannot prepare config directory."
-config_tmp=$(mktemp "$WEBHOOK_DIR/.webhook.XXXXXXXX") || exit 1
+stage=$(mktemp -d "$NOTIFY_DIR/.install.XXXXXXXX") || exit 1
 pam_tmp=""
 cleanup() {
-    [[ -z $config_tmp ]] || rm -f -- "$config_tmp"
+    rm -f -- "$stage/config" "$stage/script"
+    rmdir -- "$stage"
     [[ -z $pam_tmp ]] || rm -f -- "$pam_tmp"
 }
 trap cleanup EXIT
-# Keep the assignment format readable by earlier versions of the notifier.
-printf 'DISCORD_WEBHOOK="%s"\n' "$DISCORD_WEBHOOK_INPUT" > "$config_tmp" || exit 1
-unset DISCORD_WEBHOOK_INPUT
-chmod 600 "$config_tmp" && chown root:root "$config_tmp" || exit 1
-mv -fT -- "$config_tmp" "$WEBHOOK_PATH" || die "Cannot save webhook configuration."
-config_tmp=""
-restorecon "$WEBHOOK_DIR" "$WEBHOOK_PATH" || die "Cannot label webhook configuration."
 
-# Replace only our own PAM rule and leave other session modules intact.
+prompt="Enter your Discord webhook URL"
+[[ ! -f $WEBHOOK_PATH ]] || prompt+=" (Enter to keep existing)"
+read -rs -p "$prompt: " webhook || exit 1
+echo
+if [[ -z $webhook && -f $WEBHOOK_PATH ]]; then
+    mapfile -t lines < "$WEBHOOK_PATH" || die "Cannot read existing configuration."
+    [[ ${#lines[@]} == 1 ]] || die "Invalid existing configuration."
+    webhook=${lines[0]}
+    legacy='^DISCORD_WEBHOOK="([^"]+)"$'
+    [[ ! $webhook =~ $legacy ]] || webhook=${BASH_REMATCH[1]}
+fi
+[[ $webhook =~ ^https://discord\.com/api/webhooks/[0-9]+/[A-Za-z0-9._-]+$ ]] ||
+    die "Invalid Discord webhook URL."
+printf 'DISCORD_WEBHOOK="%s"\n' "$webhook" > "$stage/config" || exit 1
+unset webhook lines
+install -m 700 -o root -g root "$SOURCE" "$stage/script" || exit 1
+chmod 600 "$stage/config" && chown root:root "$stage/config" || exit 1
+
+# Preserve the normal script and log labels after moving them under /etc.
+if selinuxenabled; then
+    command -v semanage >/dev/null || die "Install policycoreutils-python-utils first."
+    set_label() {
+        local path=$1 label=$2 pattern=$3
+        [[ $(matchpathcon -n "$path") == *":$label:"* ]] ||
+            semanage fcontext -a -t "$label" "$pattern" ||
+            die "Check the SELinux file context for $path."
+    }
+    set_label "$NOTIFY_SCRIPT" bin_t '/etc/ssh_notify/ssh_notify\.sh'
+    set_label "$LOG_PATH" var_log_t '/etc/ssh_notify/ssh_notify\.log'
+fi
+
+mv -fT -- "$stage/config" "$WEBHOOK_PATH" || exit 1
+mv -fT -- "$stage/script" "$NOTIFY_SCRIPT" || exit 1
+if [[ -f $OLD_LOG ]]; then
+    destination=$LOG_PATH
+    if [[ -e $LOG_PATH ]]; then
+        destination=$(mktemp "$LOG_PATH.previous.XXXXXXXX") || exit 1
+    fi
+    mv -T -- "$OLD_LOG" "$destination" || die "Cannot migrate the previous log."
+    chown root:root "$destination" && chmod 600 "$destination" || exit 1
+    echo "Previous log moved to $destination"
+fi
+touch "$LOG_PATH" && chown root:root "$LOG_PATH" && chmod 600 "$LOG_PATH" || exit 1
+restorecon "$NOTIFY_DIR" "$WEBHOOK_PATH" "$NOTIFY_SCRIPT" "$LOG_PATH" || die "Cannot label notification files."
+
+# Run before other modules tear down the session. Keep pam_selinux.so close
+# ahead of the hooks and pam_selinux.so open after them.
 pam_tmp=$(mktemp /etc/pam.d/.sshd.XXXXXXXX) || exit 1
 cp --preserve=all "$PAM_SSHD" "$pam_tmp" || exit 1
-awk -v path="$NOTIFY_SCRIPT" -v rule="$PAM_LINE" '
-    $1 == "session" && $2 == "optional" && $3 == "pam_exec.so" && $4 == path {next}
-    {print}
-    END {print rule}
-' "$PAM_SSHD" > "$pam_tmp" || die "Cannot prepare PAM update."
+awk -v path="$NOTIFY_SCRIPT" -v old="$OLD_SCRIPT" '
+    function hooks() {
+        print "session optional pam_exec.so quiet seteuid type=open_session " path
+        print "session optional pam_exec.so quiet seteuid type=close_session " path
+    }
+    $1 == "session" && $2 == "optional" && $3 == "pam_exec.so" {
+        for (i=4; i<=NF; i++) {
+            if ($i ~ /^\//) {
+                if ($i == old || $i == path) next
+                break
+            }
+        }
+    }
+    {
+        line[++count]=$0
+        if ($1 == "session" && !first) first=count
+        if ($1 == "session" && $3 == "pam_selinux.so" && $4 == "close") after=count
+    }
+    END {
+        if (!after && !first) exit 1
+        for (i=1; i<=count; i++) {
+            if (!after && i == first) hooks()
+            print line[i]
+            if (i == after) hooks()
+        }
+    }
+' "$PAM_SSHD" > "$pam_tmp" || die "Cannot identify the sshd PAM session stack."
 if ! cmp -s "$PAM_SSHD" "$pam_tmp"; then
-    backup=$(mktemp /etc/pam.d/sshd.bak.XXXXXXXX) || exit 1
+    backup=$(mktemp "$NOTIFY_DIR/sshd.pam.bak.XXXXXXXX") || exit 1
     cp --preserve=all "$PAM_SSHD" "$backup" || die "PAM backup failed."
     mv -fT -- "$pam_tmp" "$PAM_SSHD" || die "PAM update failed."
     pam_tmp=""
@@ -67,4 +122,6 @@ if ! cmp -s "$PAM_SSHD" "$pam_tmp"; then
     fi
     echo "Previous PAM configuration: $backup"
 fi
-echo "Setup complete. Test a new SSH session in a separate terminal."
+echo "Installed SSH notifications in $NOTIFY_DIR"
+echo "Keep this session open. Test login and exit in a new, independent SSH connection."
+echo "Check events with: sudo tail -f $LOG_PATH"
